@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>星尘夜市 · Stardust Night Market 3D — 开放世界小游戏</title>
+<style>
+ html,body{margin:0;height:100%;background:#0b0e1d;overflow:hidden;font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+ #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+ canvas{box-shadow:0 20px 80px rgba(0,0,0,.65);border-radius:14px}
+</style></head><body>
+<div id="wrap"><canvas id="c" width="1100" height="680"></canvas></div>
+<script>
+"use strict";
+/* 星尘夜市 3D — isometric open-world delivery game.
+   Single static file, canvas pseudo-3D (extruded buildings, depth sorting,
+   lantern glow, shadows), no dependencies, no network: plays offline. */
+const cv=document.getElementById('c'),ctx=cv.getContext('2d');
+const W=1100,H=680,WORLD={w:3400,h:2500};
+const keys={};let started=false,won=false,t0=0,elapsed=0,score=0,deliveries=0,msg="",msgT=0;
+addEventListener('keydown',e=>{keys[e.key.toLowerCase()]=true;
+ if(!started&&(e.key===' '||e.key==='Enter')){started=true;t0=performance.now();}
+ if(started&&!won&&(e.key.toLowerCase()==='e'))toggleRide();
+ if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase()))e.preventDefault();});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+
+// ---- world layout: a night-market town you cross on foot or by scooter ----
+const landmarks=[
+ {x:420,y:420,name:"老街面馆",icon:"🍜",c:"#e4572e",h:150},
+ {x:2900,y:430,name:"山顶茶馆",icon:"🍵",c:"#2a9d8f",h:190},
+ {x:3050,y:2050,name:"河畔烧烤",icon:"🍢",c:"#e9c46a",h:130},
+ {x:480,y:2100,name:"夜市大排档",icon:"🏮",c:"#ef476f",h:140},
+ {x:1700,y:1150,name:"中央厨房",icon:"👨‍🍳",c:"#118ab2",h:210},
+ {x:1750,y:330,name:"星尘车站",icon:"🚉",c:"#7b5ea7",h:170},
+];
+const buildings=[],trees=[],lanterns=[];
+(function(){let seed=7;const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647;};
+ for(let i=0;i<110;i++){const x=140+rnd()*(WORLD.w-280),y=140+rnd()*(WORLD.h-280);
+  if(landmarks.some(l=>Math.hypot(l.x-x,l.y-y)<250))continue;
+  if(Math.abs(y-1250)<150||Math.abs(x-1700)<150)continue; // keep avenues clear
+  buildings.push({x,y,w:90+rnd()*130,d:80+rnd()*110,h:70+rnd()*190,
+   c:["#f4e3c1","#e8d5b5","#d9e6dd","#f2d7d5","#dfe7f5"][i%5],
+   roof:["#b5542d","#8c4a32","#5b7553","#7b5ea7","#a85751"][i%5]});}
+ for(let i=0;i<300;i++){const x=rnd()*WORLD.w,y=rnd()*WORLD.h;
+  if(Math.abs(y-1250)<95||Math.abs(x-1700)<95)continue;
+  trees.push({x,y,r:15+rnd()*20,h:55+rnd()*55});}
+ for(let x=220;x<WORLD.w;x+=260){lanterns.push({x,y:1130});lanterns.push({x:x+130,y:1370});}
+ for(let y=220;y<WORLD.h;y+=260){lanterns.push({x:1580,y});lanterns.push({x:1820,y:y+130});}
+})();
+const npcs=Array.from({length:26},(_,i)=>({x:300+Math.random()*2800,y:300+Math.random()*1900,
+ a:Math.random()*6.28,s:.4+Math.random()*.7,c:["#ffd166","#06d6a0","#ef476f","#118ab2","#f78c6b"][i%5]}));
+const player={x:1700,y:1400,r:16,dir:1,riding:false,step:0};
+const scooter={x:1755,y:1400,a:0};
+let quest=null;
+function newQuest(){const from=landmarks[4];let to;do{to=landmarks[Math.floor(Math.random()*4)];}while(quest&&to===quest.to);
+ quest={from,to,carrying:false};
+ say("新订单：去中央厨房取餐，送到「"+to.name+"」");}
+function say(s){msg=s;msgT=performance.now()+4200;}
+function beep(f){try{const a=beep.ctx||(beep.ctx=new (window.AudioContext||window.webkitAudioContext)());
+ const o=a.createOscillator(),g=a.createGain();o.frequency.value=f;o.type='sine';
+ g.gain.setValueAtTime(.12,a.currentTime);g.gain.exponentialRampToValueAtTime(.001,a.currentTime+.35);
+ o.connect(g).connect(a.destination);o.start();o.stop(a.currentTime+.36);}catch(e){}}
+function toggleRide(){if(player.riding){player.riding=false;scooter.x=player.x+40;scooter.y=player.y;say("下车，步行中");}
+ else if(Math.hypot(player.x-scooter.x,player.y-scooter.y)<80){player.riding=true;say("骑上小电驴！速度翻倍 🛵");beep(520);}
+ else say("小电驴不在附近（看小地图的黄点）");}
+function collide(x,y){for(const b of buildings)
+  if(x>b.x-b.w/2-12&&x<b.x+b.w/2+12&&y>b.y-b.d/2-12&&y<b.y+b.d/2+12)return true;return false;}
+
+function update(dt){if(!started||won)return;elapsed=(performance.now()-t0)/1000;
+ let dx=(keys['d']||keys['arrowright']?1:0)-(keys['a']||keys['arrowleft']?1:0);
+ let dy=(keys['s']||keys['arrowdown']?1:0)-(keys['w']||keys['arrowup']?1:0);
+ if(dx||dy){const m=Math.hypot(dx,dy);dx/=m;dy/=m;if(dx)player.dir=Math.sign(dx);
+  const sp=(player.riding?560:(keys['shift']?330:215))*dt;
+  const nx=Math.max(30,Math.min(WORLD.w-30,player.x+dx*sp));
+  const ny=Math.max(30,Math.min(WORLD.h-30,player.y+dy*sp));
+  if(!collide(nx,player.y))player.x=nx; if(!collide(player.x,ny))player.y=ny;
+  player.step+=dt*(player.riding?4:9); if(player.riding){scooter.x=player.x;scooter.y=player.y;scooter.a=Math.atan2(dy,dx);}}
+ for(const n of npcs){n.a+=(Math.random()-.5)*.04;n.x+=Math.cos(n.a)*n.s;n.y+=Math.sin(n.a)*n.s;
+  n.x=Math.max(40,Math.min(WORLD.w-40,n.x));n.y=Math.max(40,Math.min(WORLD.h-40,n.y));}
+ if(!quest)newQuest();
+ const target=quest.carrying?quest.to:quest.from;
+ if(Math.hypot(player.x-target.x,player.y-target.y)<110){
+  if(!quest.carrying){quest.carrying=true;say("已取餐 🛍️ 送到「"+quest.to.name+"」，跟着金色路线走");beep(660);}
+  else{deliveries++;const pts=100+Math.max(0,60-Math.floor(elapsed)%60);score+=pts;beep(880);
+   if(deliveries>=5){won=true;say("全部送达！");}else{say("送达 +"+pts+" 分（"+deliveries+"/5）");newQuest();}}}
+}
+
+// ---- isometric 3D projection ----
+const ISO={sx:.72,sy:.36}; // screen = ((x-y)*sx, (x+y)*sy - z)
+let cam={x:0,y:0};
+function P(x,y,z){return [ (x-y)*ISO.sx-cam.x, (x+y)*ISO.sy-(z||0)-cam.y ];}
+function shade(hex,f){let r,g,b;
+ if(hex[0]==='#'){const n=parseInt(hex.slice(1),16);r=(n>>16)&255;g=(n>>8)&255;b=n&255;}
+ else{const m=hex.match(/\d+/g);r=+m[0];g=+m[1];b=+m[2];}
+ return `rgb(${Math.min(255,r*f)|0},${Math.min(255,g*f)|0},${Math.min(255,b*f)|0})`;}
+function poly(pts,fill){ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));
+ ctx.closePath();ctx.fillStyle=fill;ctx.fill();}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+/* extruded box centred at (x,y), footprint w x d, height h */
+function box(x,y,w,d,h,c,roof){
+ const x0=x-w/2,x1=x+w/2,y0=y-d/2,y1=y+d/2;
+ poly([P(x0,y1,0),P(x1,y1,0),P(x1,y1,h),P(x0,y1,h)],shade(c,.84));        // south face
+ poly([P(x1,y0,0),P(x1,y1,0),P(x1,y1,h),P(x1,y0,h)],shade(c,.66));        // east face
+ poly([P(x0,y0,h),P(x1,y0,h),P(x1,y1,h),P(x0,y1,h)],roof||shade(c,1.12)); // roof
+ // lit windows on the two visible faces
+ ctx.fillStyle="rgba(255,224,150,.95)";
+ const cols=Math.max(2,Math.floor(w/42)),rows=Math.max(1,Math.floor(h/52));
+ for(let i=0;i<cols;i++)for(let j=0;j<rows;j++){
+  if((i*7+j*13+((x+y)|0))%3===0)continue;
+  const wx=x0+(i+.5)*w/cols,wz=26+j*52;
+  const a=P(wx-8,y1,wz),b=P(wx+8,y1,wz),c2=P(wx+8,y1,wz+18),d2=P(wx-8,y1,wz+18);
+  poly([a,b,c2,d2],"rgba(255,224,150,.9)");}
+}
+function shadow(x,y,rx){const [sx,sy]=P(x,y,0);ctx.fillStyle="rgba(20,30,20,.28)";
+ ctx.beginPath();ctx.ellipse(sx+8,sy+4,rx,rx*.42,0,0,6.29);ctx.fill();}
+function person(x,y,c,scale,bob){
+ shadow(x,y,20*scale);
+ const [sx,sy]=P(x,y,0),s=scale,b=bob||0;
+ ctx.fillStyle=shade(c,.8);rr(sx-11*s,sy-34*s+b,22*s,30*s,8*s);ctx.fill();       // body
+ ctx.fillStyle="#ffe0bd";ctx.beginPath();ctx.arc(sx,sy-44*s+b,11*s,0,6.29);ctx.fill(); // head
+ ctx.fillStyle="#e4572e";ctx.beginPath();ctx.arc(sx,sy-48*s+b,11*s,Math.PI,0);ctx.fill(); // cap
+}
+function drawScooter(x,y,a,riding){
+ shadow(x,y,34);
+ const [sx,sy]=P(x,y,0);
+ ctx.save();ctx.translate(sx,sy-8);ctx.scale(1,.62);ctx.rotate(a*.55);
+ ctx.fillStyle="#263238";ctx.beginPath();ctx.arc(-22,14,10,0,6.29);ctx.arc(24,14,10,0,6.29);ctx.fill();
+ ctx.fillStyle="#ffb703";rr(-34,-12,68,24,12);ctx.fill();
+ ctx.fillStyle="#e4572e";rr(8,-20,20,12,6);ctx.fill();
+ ctx.restore();
+ if(!riding){ctx.font="18px serif";ctx.textAlign="center";ctx.fillText("🛵",sx,sy-34);}
+}
+
+function draw(){
+ const night=.55+.45*Math.sin(elapsed/45); // slow day-night cycle, dusk-leaning
+ // sky
+ const sky=ctx.createLinearGradient(0,0,0,H);
+ sky.addColorStop(0,night>.7?"#141a3d":"#7fb2dd");sky.addColorStop(.55,night>.7?"#2a2350":"#cfe3ee");
+ sky.addColorStop(1,"#1d2b26");ctx.fillStyle=sky;ctx.fillRect(0,0,W,H);
+ if(night>.55){ctx.fillStyle="rgba(255,255,255,.8)";
+  for(let i=0;i<70;i++){const x=(i*173)%W,y=(i*97)%190;ctx.fillRect(x,y,2,2);}}
+ // camera follows player in iso space
+ const pc=P(player.x,player.y,0); // with old cam; recompute absolute then centre
+ const ax=(player.x-player.y)*ISO.sx,ay=(player.x+player.y)*ISO.sy;
+ cam.x=ax-W/2;cam.y=ay-H/2+40;
+ // ground plane
+ poly([P(-260,-260,0),P(WORLD.w+260,-260,0),P(WORLD.w+260,WORLD.h+260,0),P(-260,WORLD.h+260,0)],
+      night>.7?"#3f6b3a":"#7fb069");
+ // river
+ ctx.strokeStyle=night>.7?"#2b6ea8":"#5fb4d9";ctx.lineWidth=74;ctx.lineCap="round";
+ ctx.beginPath();[[-60,2150],[900,1800],[2200,2320],[3460,1920]].forEach((p,i)=>{
+  const s=P(p[0],p[1],0);i?ctx.lineTo(s[0],s[1]):ctx.moveTo(s[0],s[1]);});ctx.stroke();
+ ctx.strokeStyle="rgba(255,255,255,.35)";ctx.lineWidth=5;ctx.setLineDash([26,34]);ctx.stroke();ctx.setLineDash([]);
+ // avenues
+ poly([P(0,1180,0),P(WORLD.w,1180,0),P(WORLD.w,1320,0),P(0,1320,0)],"#565b66");
+ poly([P(1630,0,0),P(1770,0,0),P(1770,WORLD.h,0),P(1630,WORLD.h,0)],"#565b66");
+ ctx.strokeStyle="#f7e08b";ctx.lineWidth=4;ctx.setLineDash([30,24]);
+ ctx.beginPath();let a=P(0,1250,0),b=P(WORLD.w,1250,0);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);
+ a=P(1700,0,0);b=P(1700,WORLD.h,0);ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.stroke();ctx.setLineDash([]);
+ // plaza
+ const [plx,ply]=P(1700,1250,0);
+ ctx.fillStyle="#e8dcc0";ctx.beginPath();ctx.ellipse(plx,ply,190*ISO.sx*1.42,190*ISO.sy*1.42,0,0,6.29);ctx.fill();
+ ctx.strokeStyle="#c9b489";ctx.lineWidth=5;ctx.stroke();
+ // golden route on the ground
+ if(quest&&started&&!won){const t=quest.carrying?quest.to:quest.from;
+  ctx.strokeStyle="rgba(255,183,3,.95)";ctx.lineWidth=7;ctx.setLineDash([3,20]);ctx.lineCap="round";
+  ctx.beginPath();[ [player.x,player.y],[t.x,player.y],[t.x,t.y] ].forEach((p,i)=>{
+   const s=P(p[0],p[1],2);i?ctx.lineTo(s[0],s[1]):ctx.moveTo(s[0],s[1]);});ctx.stroke();ctx.setLineDash([]);
+  // beacon pillar at target
+  const [tx,ty]=P(t.x,t.y,0),pulse=1+.18*Math.sin(performance.now()/220);
+  const grad=ctx.createLinearGradient(0,ty-320,0,ty);
+  grad.addColorStop(0,"rgba(255,183,3,0)");grad.addColorStop(1,"rgba(255,183,3,.55)");
+  ctx.fillStyle=grad;ctx.fillRect(tx-26*pulse,ty-320,52*pulse,320);
+  ctx.strokeStyle="#ffb703";ctx.lineWidth=5;ctx.beginPath();
+  ctx.ellipse(tx,ty,64*pulse,30*pulse,0,0,6.29);ctx.stroke();}
+ // depth-sorted 3D objects
+ const objs=[];
+ for(const bd of buildings)objs.push({x:bd.x,y:bd.y,k:bd.x+bd.y,f:()=>{shadow(bd.x,bd.y,bd.w*.62);box(bd.x,bd.y,bd.w,bd.d,bd.h,bd.c,bd.roof);}});
+ for(const t of trees)objs.push({x:t.x,y:t.y,k:t.x+t.y,f:()=>{shadow(t.x,t.y,t.r*1.1);
+  const [sx,sy]=P(t.x,t.y,0);
+  ctx.fillStyle="#6b4a2f";ctx.fillRect(sx-4,sy-t.h*.45,8,t.h*.45);
+  ctx.fillStyle="#4e7d3a";ctx.beginPath();ctx.arc(sx,sy-t.h*.72,t.r*1.25,0,6.29);ctx.fill();
+  ctx.fillStyle="#63914c";ctx.beginPath();ctx.arc(sx-t.r*.4,sy-t.h*.9,t.r*.85,0,6.29);ctx.fill();
+  ctx.fillStyle="#7cab5e";ctx.beginPath();ctx.arc(sx+t.r*.3,sy-t.h*1.02,t.r*.55,0,6.29);ctx.fill();}});
+ for(const l of landmarks)objs.push({x:l.x,y:l.y,k:l.x+l.y,f:()=>{
+  shadow(l.x,l.y,150);box(l.x,l.y,230,190,l.h,l.c,shade(l.c,1.25));
+  box(l.x,l.y,120,100,l.h+46,shade(l.c,1.1),shade(l.c,.8)); // rooftop tier
+  const [sx,sy]=P(l.x,l.y,l.h+58);
+  ctx.fillStyle="rgba(13,17,32,.88)";const label=l.icon+" "+l.name;
+  ctx.font="bold 21px sans-serif";const w=ctx.measureText(label).width+30;
+  rr(sx-w/2,sy-40,w,38,19);ctx.fill();
+  ctx.strokeStyle=l.c;ctx.lineWidth=2.5;ctx.stroke();
+  ctx.fillStyle="#fff";ctx.textAlign="center";ctx.fillText(label,sx,sy-14);
+  for(const s of[-1,1]){const [lx,ly]=P(l.x+s*150,l.y+90,86);
+   const g=ctx.createRadialGradient(lx,ly,2,lx,ly,52);
+   g.addColorStop(0,"rgba(255,120,90,.95)");g.addColorStop(1,"rgba(255,120,90,0)");
+   ctx.fillStyle=g;ctx.beginPath();ctx.arc(lx,ly,52,0,6.29);ctx.fill();
+   ctx.font="26px serif";ctx.fillText("🏮",lx,ly+9);}}});
+ for(const n of npcs)objs.push({x:n.x,y:n.y,k:n.x+n.y,f:()=>person(n.x,n.y,n.c,.92,Math.sin(performance.now()/160+n.x)*2)});
+ if(!player.riding)objs.push({x:scooter.x,y:scooter.y,k:scooter.x+scooter.y,f:()=>drawScooter(scooter.x,scooter.y,scooter.a,false)});
+ objs.push({x:player.x,y:player.y,k:player.x+player.y+1,f:()=>{
+  if(player.riding)drawScooter(player.x,player.y,scooter.a,true);
+  person(player.x,player.y-(player.riding?6:0),"#118ab2",1.18,Math.sin(player.step)*3-(player.riding?16:0));
+  const [sx,sy]=P(player.x,player.y,0);
+  ctx.font="20px serif";ctx.textAlign="center";
+  ctx.fillText(quest&&quest.carrying?"🛍️":"🧢",sx+26*player.dir,sy-52);}});
+ objs.sort((p,q)=>p.k-q.k);
+ for(const o of objs){const s=P(o.x,o.y,0);if(s[0]<-520||s[0]>W+520||s[1]<-420||s[1]>H+320)continue;o.f();}
+ // player marker so the character is never lost behind a building
+ if(started&&!won){const [px,py]=P(player.x,player.y,0);
+  const bobY=py-86+Math.sin(performance.now()/240)*5;
+  ctx.fillStyle="#ffb703";ctx.beginPath();
+  ctx.moveTo(px-11,bobY);ctx.lineTo(px+11,bobY);ctx.lineTo(px,bobY+16);ctx.closePath();ctx.fill();
+  ctx.strokeStyle="rgba(13,17,32,.85)";ctx.lineWidth=2;ctx.stroke();}
+ // lantern glow along avenues (drawn over ground, under HUD)
+ for(const l of lanterns){const [sx,sy]=P(l.x,l.y,74);
+  if(sx<-80||sx>W+80||sy<-80||sy>H+80)continue;
+  const [gx,gy]=P(l.x,l.y,0);
+  ctx.strokeStyle="#3a3f4a";ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(gx,gy);ctx.lineTo(sx,sy+8);ctx.stroke();
+  const g=ctx.createRadialGradient(sx,sy,2,sx,sy,58);
+  g.addColorStop(0,`rgba(255,190,90,${.55+.4*night})`);g.addColorStop(1,"rgba(255,190,90,0)");
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(sx,sy,58,0,6.29);ctx.fill();
+  ctx.font="22px serif";ctx.textAlign="center";ctx.fillText("🏮",sx,sy+8);}
+ // night tint
+ ctx.fillStyle=`rgba(14,18,52,${Math.max(0,night-.45)*.42})`;ctx.fillRect(0,0,W,H);
+ // HUD
+ ctx.fillStyle="rgba(13,17,32,.85)";rr(16,14,486,86,14);ctx.fill();
+ ctx.fillStyle="#fff";ctx.textAlign="left";ctx.font="bold 24px sans-serif";
+ ctx.fillText("🏮 星尘夜市 3D · 外卖骑士",34,48);
+ ctx.font="18px sans-serif";ctx.fillStyle="#ffd166";
+ const qt=quest?(quest.carrying?"送到「"+quest.to.name+"」":"去中央厨房取餐"):"";
+ ctx.fillText(`订单 ${deliveries}/5   分数 ${score}   ${qt}`,34,80);
+ ctx.fillStyle="rgba(13,17,32,.75)";rr(16,H-52,560,38,12);ctx.fill();
+ ctx.fillStyle="#e8ecf5";ctx.font="16px sans-serif";
+ ctx.fillText("WASD/方向键 移动 · Shift 奔跑 · E 上下小电驴 · 跟着金色路线送餐",30,H-27);
+ // minimap
+ const mw=210,mh=155,mx=W-mw-16,my=14,sx=mw/WORLD.w,sy=mh/WORLD.h;
+ ctx.fillStyle="rgba(13,17,32,.88)";rr(mx-6,my-6,mw+12,mh+12,14);ctx.fill();
+ ctx.fillStyle="#9ccb7d";rr(mx,my,mw,mh,9);ctx.fill();
+ ctx.fillStyle="#6b6f7a";ctx.fillRect(mx,my+1180*sy,mw,140*sy);ctx.fillRect(mx+1630*sx,my,140*sx,mh);
+ for(const l of landmarks){ctx.fillStyle=l.c;ctx.beginPath();ctx.arc(mx+l.x*sx,my+l.y*sy,5,0,6.29);ctx.fill();}
+ ctx.fillStyle="#ffb703";ctx.beginPath();ctx.arc(mx+scooter.x*sx,my+scooter.y*sy,5,0,6.29);ctx.fill();
+ if(quest){const t=quest.carrying?quest.to:quest.from;
+  ctx.strokeStyle="#fff";ctx.lineWidth=2.5;ctx.beginPath();ctx.arc(mx+t.x*sx,my+t.y*sy,9+2*Math.sin(performance.now()/200),0,6.29);ctx.stroke();}
+ ctx.fillStyle="#fff";ctx.beginPath();ctx.arc(mx+player.x*sx,my+player.y*sy,6,0,6.29);ctx.fill();
+ ctx.strokeStyle="#118ab2";ctx.lineWidth=3;ctx.stroke();
+ if(msg&&performance.now()<msgT){ctx.font="bold 21px sans-serif";
+  const w=ctx.measureText(msg).width+44;
+  ctx.fillStyle="rgba(13,17,32,.9)";rr((W-w)/2,116,w,46,23);ctx.fill();
+  ctx.fillStyle="#ffe9a8";ctx.textAlign="center";ctx.fillText(msg,W/2,147);}
+ if(!started){ctx.fillStyle="rgba(10,13,28,.66)";ctx.fillRect(0,0,W,H);ctx.textAlign="center";
+  ctx.fillStyle="#ffd166";ctx.font="bold 60px sans-serif";ctx.fillText("🏮 星尘夜市 3D",W/2,242);
+  ctx.fillStyle="#fff";ctx.font="25px sans-serif";
+  ctx.fillText("一座可以步行、也可以骑小电驴横穿的开放世界小镇",W/2,298);
+  ctx.font="21px sans-serif";ctx.fillStyle="#cfd8ec";
+  ctx.fillText("从中央厨房取餐，送到面馆、茶馆、烧烤与夜市大排档 —— 完成 5 单！",W/2,344);
+  ctx.fillText("WASD 移动 · Shift 奔跑 · E 上下车",W/2,386);
+  ctx.fillStyle="#ffb703";rr(W/2-150,426,300,58,29);ctx.fill();
+  ctx.fillStyle="#263238";ctx.font="bold 24px sans-serif";ctx.fillText("按空格开始 ▶",W/2,464);}
+ if(won){ctx.fillStyle="rgba(10,13,28,.7)";ctx.fillRect(0,0,W,H);ctx.textAlign="center";
+  ctx.font="64px serif";ctx.fillText("🏆",W/2,240);
+  ctx.fillStyle="#ffd166";ctx.font="bold 46px sans-serif";ctx.fillText("夜市外卖王！",W/2,315);
+  ctx.fillStyle="#fff";ctx.font="25px sans-serif";
+  ctx.fillText(`5 单全部送达 · 总分 ${score} · 用时 ${elapsed.toFixed(0)} 秒`,W/2,365);
+  ctx.font="20px sans-serif";ctx.fillStyle="#cfd8ec";
+  ctx.fillText("刷新页面再来一局，挑战更快路线",W/2,410);}
+}
+let last=performance.now();
+(function loop(now){const dt=Math.min(.05,(now-last)/1000);last=now;update(dt);draw();requestAnimationFrame(loop);})(last);
+</script></body></html>
